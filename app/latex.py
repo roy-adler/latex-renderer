@@ -4,16 +4,39 @@ import base64, gzip, os, pathlib, re, shutil, subprocess, tempfile, zipfile, io
 from fastapi import HTTPException
 
 
+# latexmk runs Perl code from rc files it finds in the working directory, which bypasses
+# -no-shell-escape. Compiles run with -norc, and these files are removed from every workdir too.
+LATEXMK_RC_NAMES = {"latexmkrc", ".latexmkrc", "_latexmkrc"}
+
+# A single file name for /render-source: letters, digits, dot, dash, underscore; no leading dot.
+SAFE_TEX_FILENAME = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.\-]{0,99}\.tex$")
+
+
+def is_within(base: str, path: str) -> bool:
+    """True if path resolves to base or a location inside it."""
+    base_real = os.path.realpath(base)
+    path_real = os.path.realpath(path)
+    return os.path.commonpath([base_real, path_real]) == base_real
+
+
+def remove_latexmk_rc_files(workdir: str) -> None:
+    """Delete latexmk rc files anywhere in workdir, so user uploads cannot configure latexmk."""
+    for root, _dirs, files in os.walk(workdir):
+        for name in files:
+            if name.lower() in LATEXMK_RC_NAMES:
+                os.remove(os.path.join(root, name))
+
+
 def extract_zip_to_tmp(zip_bytes: bytes) -> str:
     """Extract a ZIP archive to a temporary directory, validating paths."""
     workdir = tempfile.mkdtemp(prefix="latexapi_")
     with zipfile.ZipFile(io.BytesIO(zip_bytes)) as z:
         for member in z.namelist():
-            target = os.path.realpath(os.path.join(workdir, member))
-            if not target.startswith(os.path.realpath(workdir)):
+            if not is_within(workdir, os.path.join(workdir, member)):
                 shutil.rmtree(workdir, ignore_errors=True)
                 raise HTTPException(400, f"Invalid path in zip: {member}")
         z.extractall(workdir)
+    remove_latexmk_rc_files(workdir)
     return workdir
 
 
@@ -21,6 +44,8 @@ def detect_entrypoint(workdir: str, explicit: str | None) -> str:
     """Find the main .tex entrypoint in a working directory."""
     if explicit:
         ep = pathlib.Path(workdir, explicit)
+        if not is_within(workdir, str(ep)):
+            raise HTTPException(400, "Invalid entrypoint.")
         if not ep.exists():
             raise HTTPException(400, f"Entrypoint '{explicit}' not found.")
         return str(ep)
@@ -38,8 +63,9 @@ def detect_entrypoint(workdir: str, explicit: str | None) -> str:
 def compile_latexmk(entry: str, runs: int) -> tuple[str, str]:
     """Compile a LaTeX file with latexmk, returning (pdf_path, log)."""
     shell = "-no-shell-escape"
+    remove_latexmk_rc_files(str(pathlib.Path(entry).parent))
     cmd = [
-        "latexmk", "-pdf", "-interaction=nonstopmode", shell,
+        "latexmk", "-norc", "-pdf", "-interaction=nonstopmode", shell,
         "-halt-on-error", "-file-line-error", "-silent", "-f",
         "-pdflatex=pdflatex -synctex=1 %O %S",
     ]
@@ -227,10 +253,11 @@ def write_project_files_to_workdir(files_with_content: list[dict], workdir: str)
     """Write a list of project file dicts (with 'filename', 'content', 'is_binary') to a working directory."""
     for full_file in files_with_content:
         fpath = os.path.join(workdir, full_file["filename"])
-        os.makedirs(os.path.dirname(fpath) or workdir, exist_ok=True)
-        real_path = os.path.realpath(fpath)
-        if not real_path.startswith(os.path.realpath(workdir)):
+        if not is_within(workdir, fpath) or os.path.realpath(fpath) == os.path.realpath(workdir):
             raise HTTPException(400, f"Invalid filename: {full_file['filename']}")
+        if os.path.basename(fpath).lower() in LATEXMK_RC_NAMES:
+            continue
+        os.makedirs(os.path.dirname(fpath) or workdir, exist_ok=True)
         if full_file.get("is_binary"):
             with open(fpath, "wb") as f:
                 f.write(base64.b64decode(full_file["content"]))
