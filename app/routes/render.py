@@ -11,7 +11,7 @@ from database import (
 from auth import require_user
 from ratelimit import limiter
 from latex import (
-    compile_latexmk, detect_entrypoint,
+    compile_latexmk, detect_entrypoint, SAFE_TEX_FILENAME,
     write_project_files_to_workdir, synctex_forward, synctex_inverse,
     has_synctex_file,
 )
@@ -168,6 +168,8 @@ async def render_source(
     runs: int = Form(3),
 ):
     """Compile raw LaTeX source text and return PDF + synctex token (used by Live Mode)."""
+    if not SAFE_TEX_FILENAME.match(filename):
+        raise HTTPException(400, "filename must be a plain .tex file name, e.g. main.tex")
     t_start = time.monotonic()
     workdir = tempfile.mkdtemp(prefix="latexapi_live_")
     entry = os.path.join(workdir, filename)
